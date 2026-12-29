@@ -20,9 +20,9 @@ const DB_NAME = 'ecpms_media_db_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'files';
 
-const IMAGE_EXTENSIONS = /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i;
-const DOC_EXTENSIONS = /\.(jpe?g|png|webp|gif|bmp|heic|heif|pdf)$/i;
-const VIDEO_EXTENSIONS = /\.(mp4|webm|mov|m4v|ogv|ogg)$/i;
+const IMAGE_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
+const DOC_EXTENSIONS = /\.(jpe?g|png|webp|pdf)$/i;
+const VIDEO_EXTENSIONS = /\.(mp4|webm|mov|ogv|ogg)$/i;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -92,27 +92,32 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function resolveMimeType(file: File): string {
-  if (file.type) return file.type;
+export function resolveMediaMimeType(file: File): string {
+  if (file.type) {
+    const t = file.type.toLowerCase();
+    if (t === 'image/jpg') return 'image/jpeg';
+    return t;
+  }
   if (/\.pdf$/i.test(file.name)) return 'application/pdf';
   if (/\.png$/i.test(file.name)) return 'image/png';
   if (/\.webp$/i.test(file.name)) return 'image/webp';
-  if (/\.gif$/i.test(file.name)) return 'image/gif';
   if (/\.jpe?g$/i.test(file.name)) return 'image/jpeg';
   if (/\.webm$/i.test(file.name)) return 'video/webm';
   if (/\.mov$/i.test(file.name)) return 'video/quicktime';
-  if (/\.(mp4|m4v)$/i.test(file.name)) return 'video/mp4';
+  if (/\.mp4$/i.test(file.name)) return 'video/mp4';
   if (/\.(ogv|ogg)$/i.test(file.name)) return 'video/ogg';
   return 'application/octet-stream';
 }
 
+const ALLOWED_DOC_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_PHOTO_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/ogg']);
+
 export function validateDocumentFile(file: File): string | null {
-  const isAllowedType =
-    file.type.startsWith('image/') ||
-    file.type === 'application/pdf' ||
-    DOC_EXTENSIONS.test(file.name);
+  const mime = resolveMediaMimeType(file);
+  const isAllowedType = ALLOWED_DOC_MIMES.has(mime) || DOC_EXTENSIONS.test(file.name);
   if (!isAllowedType) {
-    return `"${file.name}" is not supported. Upload an image (JPG, PNG, WebP) or PDF file.`;
+    return `"${file.name}" is not supported. Upload a PDF, JPG, JPEG, PNG, or WebP file.`;
   }
   if (file.size === 0) {
     return `"${file.name}" is empty and cannot be uploaded.`;
@@ -124,9 +129,10 @@ export function validateDocumentFile(file: File): string | null {
 }
 
 export function validateVehiclePhoto(file: File): string | null {
-  const isImage = file.type.startsWith('image/') || IMAGE_EXTENSIONS.test(file.name);
+  const mime = resolveMediaMimeType(file);
+  const isImage = ALLOWED_PHOTO_MIMES.has(mime) || IMAGE_EXTENSIONS.test(file.name);
   if (!isImage) {
-    return `"${file.name}" is not an image. Only photo files (JPG, PNG, WebP, GIF) are allowed.`;
+    return `"${file.name}" is not a supported image. Upload JPG, JPEG, PNG, or WebP.`;
   }
   if (file.size === 0) {
     return `"${file.name}" is empty and cannot be uploaded.`;
@@ -140,10 +146,11 @@ export function validateVehiclePhoto(file: File): string | null {
 export async function validateInspectionVideo(
   file: File
 ): Promise<{ error: string | null; durationSec?: number }> {
-  const isVideo = file.type.startsWith('video/') || VIDEO_EXTENSIONS.test(file.name);
+  const mime = resolveMediaMimeType(file);
+  const isVideo = ALLOWED_VIDEO_MIMES.has(mime) || VIDEO_EXTENSIONS.test(file.name);
   if (!isVideo) {
     return {
-      error: `"${file.name}" is not a video file. Upload an MP4, WebM, or MOV clip.`,
+      error: `"${file.name}" is not a supported video file. Upload an MP4, WebM, MOV, or OGG clip.`,
     };
   }
   if (file.size === 0) {
@@ -246,7 +253,7 @@ export async function saveMediaFile(
     id: createMediaId(kind),
     kind,
     name: file.name,
-    mimeType: resolveMimeType(file),
+    mimeType: resolveMediaMimeType(file),
     size: file.size,
     blob: file,
     durationSec,

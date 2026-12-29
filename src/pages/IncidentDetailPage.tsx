@@ -451,7 +451,7 @@ export function IncidentDetailPage() {
           {/* Evidence Gallery */}
           <Card
             title="Evidence Gallery"
-            subtitle="Photos, document PDFs, and inspection videos loaded from local mediaDb (IndexedDB)"
+            subtitle="Private Supabase Storage evidence (short-lived signed URLs) with local demo fallback"
           >
             <EvidenceGallery incident={incident} inspection={linkedInspection} />
           </Card>

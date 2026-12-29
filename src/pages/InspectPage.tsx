@@ -34,11 +34,13 @@ import {
   deleteMediaFiles,
   formatFileSize,
   getMediaFile,
+  resolveMediaMimeType,
   saveMediaFile,
   validateDocumentFile,
   validateInspectionVideo,
   validateVehiclePhoto,
 } from '../lib/mediaDb';
+import { backendApi, getBackendToken } from '../lib/backendApi';
 import {
   getVehicleHistory,
   normalizeVehicleNo,
@@ -688,14 +690,31 @@ export function InspectPage() {
         continue;
       }
       try {
-        const record = await saveMediaFile(file, 'document');
-        saved.push({
-          id: record.id,
-          name: record.name,
-          mimeType: record.mimeType,
-          size: record.size,
-          url: createTrackedObjectUrl(record.blob),
-        });
+        const mimeType = resolveMediaMimeType(file);
+        if (getBackendToken()) {
+          const uploaded = await backendApi.uploadEvidenceFile(file, {
+            kind: 'document',
+            mimeType,
+            checkPostId: checkPostId || undefined,
+            vehicleNo: vehicleNo || undefined,
+          });
+          saved.push({
+            id: uploaded.displayId ?? uploaded.id,
+            name: uploaded.fileName,
+            mimeType: uploaded.mimeType,
+            size: uploaded.sizeBytes,
+            url: createTrackedObjectUrl(file),
+          });
+        } else {
+          const record = await saveMediaFile(file, 'document');
+          saved.push({
+            id: record.id,
+            name: record.name,
+            mimeType: record.mimeType,
+            size: record.size,
+            url: createTrackedObjectUrl(record.blob),
+          });
+        }
       } catch (err) {
         errors.push(
           err instanceof Error
@@ -726,7 +745,11 @@ export function InspectPage() {
   ) => {
     setDocErrors((prev) => ({ ...prev, [type]: undefined }));
     try {
-      await deleteMediaFile(item.id);
+      if (getBackendToken() && (item.id.startsWith('EVD-') || !item.id.startsWith('media-'))) {
+        await backendApi.deleteEvidence(item.id);
+      } else {
+        await deleteMediaFile(item.id);
+      }
       revokeTrackedObjectUrl(item.url);
       setDocuments((prev) =>
         prev.map((doc) =>
@@ -770,14 +793,31 @@ export function InspectPage() {
         continue;
       }
       try {
-        const record = await saveMediaFile(file, 'vehicle_photo');
-        saved.push({
-          id: record.id,
-          name: record.name,
-          mimeType: record.mimeType,
-          size: record.size,
-          url: createTrackedObjectUrl(record.blob),
-        });
+        const mimeType = resolveMediaMimeType(file);
+        if (getBackendToken()) {
+          const uploaded = await backendApi.uploadEvidenceFile(file, {
+            kind: 'vehicle_photo',
+            mimeType,
+            checkPostId: checkPostId || undefined,
+            vehicleNo: vehicleNo || undefined,
+          });
+          saved.push({
+            id: uploaded.displayId ?? uploaded.id,
+            name: uploaded.fileName,
+            mimeType: uploaded.mimeType,
+            size: uploaded.sizeBytes,
+            url: createTrackedObjectUrl(file),
+          });
+        } else {
+          const record = await saveMediaFile(file, 'vehicle_photo');
+          saved.push({
+            id: record.id,
+            name: record.name,
+            mimeType: record.mimeType,
+            size: record.size,
+            url: createTrackedObjectUrl(record.blob),
+          });
+        }
       } catch (err) {
         errors.push(
           err instanceof Error
@@ -799,7 +839,11 @@ export function InspectPage() {
   const handleRemoveVehiclePhoto = async (item: MediaPreviewItem) => {
     setPhotoError('');
     try {
-      await deleteMediaFile(item.id);
+      if (getBackendToken() && (item.id.startsWith('EVD-') || !item.id.startsWith('media-'))) {
+        await backendApi.deleteEvidence(item.id);
+      } else {
+        await deleteMediaFile(item.id);
+      }
       revokeTrackedObjectUrl(item.url);
       setVehiclePhotos((prev) => prev.filter((p) => p.id !== item.id));
     } catch (err) {
@@ -828,23 +872,47 @@ export function InspectPage() {
     }
 
     try {
-      const record = await saveMediaFile(file, 'video', validation.durationSec);
+      const mimeType = resolveMediaMimeType(file);
+      let nextPreview: MediaPreviewItem;
+      if (getBackendToken()) {
+        const uploaded = await backendApi.uploadEvidenceFile(file, {
+          kind: 'video',
+          mimeType,
+          durationSec: validation.durationSec,
+          checkPostId: checkPostId || undefined,
+          vehicleNo: vehicleNo || undefined,
+        });
+        nextPreview = {
+          id: uploaded.displayId ?? uploaded.id,
+          name: uploaded.fileName,
+          mimeType: uploaded.mimeType,
+          size: uploaded.sizeBytes,
+          url: createTrackedObjectUrl(file),
+          durationSec: uploaded.durationSec ?? validation.durationSec,
+        };
+      } else {
+        const record = await saveMediaFile(file, 'video', validation.durationSec);
+        nextPreview = {
+          id: record.id,
+          name: record.name,
+          mimeType: record.mimeType,
+          size: record.size,
+          url: createTrackedObjectUrl(record.blob),
+          durationSec: record.durationSec,
+        };
+      }
       const previousVideo = videoItem;
-      const nextPreview: MediaPreviewItem = {
-        id: record.id,
-        name: record.name,
-        mimeType: record.mimeType,
-        size: record.size,
-        url: createTrackedObjectUrl(record.blob),
-        durationSec: record.durationSec,
-      };
       setVideoItem(nextPreview);
 
       if (previousVideo) {
         revokeTrackedObjectUrl(previousVideo.url);
-        await deleteMediaFile(previousVideo.id).catch(() => {
-          // Non-fatal: new video is already saved.
-        });
+        if (getBackendToken() && (previousVideo.id.startsWith('EVD-') || !previousVideo.id.startsWith('media-'))) {
+          await backendApi.deleteEvidence(previousVideo.id).catch(() => {});
+        } else {
+          await deleteMediaFile(previousVideo.id).catch(() => {
+            // Non-fatal: new video is already saved.
+          });
+        }
       }
     } catch (err) {
       setVideoError(
@@ -861,7 +929,11 @@ export function InspectPage() {
     if (!videoItem) return;
     setVideoError('');
     try {
-      await deleteMediaFile(videoItem.id);
+      if (getBackendToken() && (videoItem.id.startsWith('EVD-') || !videoItem.id.startsWith('media-'))) {
+        await backendApi.deleteEvidence(videoItem.id);
+      } else {
+        await deleteMediaFile(videoItem.id);
+      }
       revokeTrackedObjectUrl(videoItem.url);
       setVideoItem(null);
     } catch (err) {

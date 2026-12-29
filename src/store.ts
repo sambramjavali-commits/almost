@@ -500,7 +500,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       set({ isSyncing: true, syncError: null });
       try {
         const res = await backendApi.login(email, password);
-        setBackendToken(res.accessToken);
+        setBackendToken(res.accessToken, res.refreshToken ?? null);
         writeSessionUser(res.user);
         set({ currentUser: res.user, backendOnline: true, isSyncing: false });
         await get().hydrateFromBackend();
@@ -546,13 +546,25 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         writeSessionUser(me);
         set({ ...nextShared, currentUser: me, backendOnline: true, isSyncing: false });
       } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (status === 401 || status === 403) {
+          setBackendToken(null, null);
+          writeSessionUser(null);
+          set({ currentUser: null, backendOnline: false, isSyncing: false, syncError: null });
+          return;
+        }
         const msg = err instanceof Error ? err.message : 'Backend sync failed.';
         set({ isSyncing: false, syncError: msg });
       }
     },
 
     logout: () => {
-      setBackendToken(null);
+      if (hasToken()) {
+        void backendApi.logout().catch(() => {
+          // best-effort server logout
+        });
+      }
+      setBackendToken(null, null);
       writeSessionUser(null);
       set({ currentUser: null, syncError: null });
     },

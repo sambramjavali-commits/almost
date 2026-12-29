@@ -10,7 +10,10 @@ const envSchema = z.object({
   SUPABASE_ANON_KEY: z.string().min(1).optional(),
   SUPABASE_SECRET_KEY: z.string().min(1).optional(),
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1).optional(),
-  SUPABASE_STORAGE_BUCKET: z.string().min(1).default('evidence-private'),
+  BUCKET_PHOTOS: z.string().min(1).default('inspection-photos'),
+  BUCKET_VIDEOS: z.string().min(1).default('inspection-videos'),
+  BUCKET_DOCUMENTS: z.string().min(1).default('inspection-documents'),
+  SIGNED_URL_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
 }).superRefine((values, context) => {
   if (!values.SUPABASE_PUBLISHABLE_KEY && !values.SUPABASE_ANON_KEY) {
     context.addIssue({ code: 'custom', path: ['SUPABASE_PUBLISHABLE_KEY'], message: 'Set SUPABASE_PUBLISHABLE_KEY (or legacy SUPABASE_ANON_KEY)' });

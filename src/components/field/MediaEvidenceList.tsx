@@ -8,6 +8,7 @@ import {
   Video,
 } from 'lucide-react';
 import { formatFileSize, getMediaFile, type StoredMediaRecord } from '../../lib/mediaDb';
+import { backendApi, getBackendToken } from '../../lib/backendApi';
 import { Badge, Modal } from '../ui';
 
 interface ResolvedMediaItem {
@@ -67,6 +68,31 @@ export function MediaEvidenceList({
     void Promise.all(
       mediaIds.map(async (id): Promise<ResolvedMediaItem> => {
         try {
+          if (getBackendToken()) {
+            try {
+              const dl = await backendApi.getEvidenceDownloadUrl(id);
+              const inferredKind: StoredMediaRecord['kind'] =
+                kindHint ??
+                (dl.mimeType.startsWith('video/')
+                  ? 'video'
+                  : dl.mimeType === 'application/pdf'
+                    ? 'document'
+                    : 'vehicle_photo');
+              const record: StoredMediaRecord = {
+                id: dl.displayId ?? dl.id,
+                kind: inferredKind,
+                name: dl.fileName,
+                mimeType: dl.mimeType,
+                size: dl.sizeBytes,
+                blob: new Blob(),
+                durationSec: dl.durationSec,
+                createdAt: new Date().toISOString(),
+              };
+              return { id, status: 'ready', record, url: dl.url };
+            } catch {
+              // Fall back to local IndexedDB for unsynced offline/demo items
+            }
+          }
           const record = await getMediaFile(id);
           if (!record) {
             return { id, status: 'missing' };
@@ -112,7 +138,7 @@ export function MediaEvidenceList({
             {title}
           </p>
           <Badge variant="neutral" dot={false}>
-            Device-local IndexedDB
+            {getBackendToken() ? 'Private Cloud Storage' : 'Device-local IndexedDB'}
           </Badge>
         </div>
       )}

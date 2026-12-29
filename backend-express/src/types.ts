@@ -5,6 +5,7 @@ export type AccountStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
 
 export interface AuthUser {
   id: string;
+  displayId?: string | null;
   email: string | null;
   role: AppRole | null;
   status: AccountStatus;
@@ -15,5 +16,6 @@ export interface AuthUser {
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
+  accessToken?: string;
   requestId?: string;
 }

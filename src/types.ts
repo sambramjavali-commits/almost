@@ -2,8 +2,11 @@ export type UserRole = 'officer' | 'supervisor' | 'admin';
 
 export interface User {
   id: string;
+  displayId?: string;
   name: string;
+  email?: string;
   role: UserRole;
+  status?: string;
   checkPostId?: string;
 }
 
@@ -18,6 +21,8 @@ export type CheckPostCategory =
 
 export interface CheckPost {
   id: string;
+  displayId?: string;
+  code?: string;
   name: string;
   lat: number;
   lng: number;
@@ -63,6 +68,7 @@ export type InspectionIssueType = 'document_issue' | IncidentCategory;
 
 export interface Inspection {
   id: string;
+  displayId?: string;
   refNo: string;
   checkPostId: string;
   officerId: string;
@@ -105,6 +111,7 @@ export interface TimelineEntry {
 
 export interface Incident {
   id: string;
+  displayId?: string;
   inspectionId: string;
   checkPostId: string;
   category: IncidentCategory;

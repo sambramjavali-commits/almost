@@ -230,7 +230,7 @@ export function downloadCsv(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const MEDIA_ID_RE = /media-(?:doc|pho|vid)-[a-zA-Z0-9-]+/g;
+const MEDIA_ID_RE = /(?:media-(?:doc|pho|vid)-[a-zA-Z0-9-]+|EVD-\d+)/g;
 
 export function extractMediaIdsFromText(text: string): string[] {
   const matches = text.match(MEDIA_ID_RE);

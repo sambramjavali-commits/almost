@@ -24,7 +24,7 @@ export async function requireAuth(
 
   const { data: profile, error } = await supabaseAdmin
     .from('profiles')
-    .select('id, email, role, status, full_name, check_post_id')
+    .select('id, display_id, email, role, status, full_name, check_post_id')
     .eq('id', authData.user.id)
     .maybeSingle();
 
@@ -50,8 +50,10 @@ export async function requireAuth(
     });
   }
 
+  req.accessToken = token;
   req.user = {
     id: profile.id,
+    displayId: profile.display_id ?? null,
     email: profile.email ?? authData.user.email ?? null,
     role: profile.role as AppRole,
     status,

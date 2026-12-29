@@ -16,6 +16,8 @@ const allowedOrigins = new Set([
   env.FRONTEND_ORIGIN,
   'http://localhost:5173',
   'http://127.0.0.1:5173',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
 ]);
 app.use(
   cors({
@@ -51,7 +53,7 @@ app.get('/health', (_req, res) =>
       status: 'ok',
       backend: 'express-supabase',
       supabaseUrl: env.SUPABASE_URL,
-      storageBucket: env.SUPABASE_STORAGE_BUCKET,
+      buckets: [env.BUCKET_PHOTOS, env.BUCKET_VIDEOS, env.BUCKET_DOCUMENTS],
     },
   })
 );
