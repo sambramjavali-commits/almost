@@ -1,11 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
   ExternalLink,
   FileText,
+  HardDrive,
   History,
   Image as ImageIcon,
   Plus,
@@ -15,6 +18,7 @@ import {
   Upload,
   Video,
 } from 'lucide-react';
+import { PlateOcrPanel } from '../components/field/PlateOcrPanel';
 import {
   Badge,
   Button,
@@ -29,6 +33,7 @@ import {
   deleteMediaFile,
   deleteMediaFiles,
   formatFileSize,
+  getMediaFile,
   saveMediaFile,
   validateDocumentFile,
   validateInspectionVideo,
@@ -56,6 +61,11 @@ import {
 
 const FULL_PLATE_RE =
   /^(?:[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{4}|\d{2}BH\d{4}[A-Z]{1,2})$/;
+
+const PHONE_RE = /^\+?\d{10,13}$/;
+
+const DRAFT_STORAGE_PREFIX = 'ecpms_inspect_draft_v1:';
+const DUPLICATE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 
 const DOCUMENT_ORDER: { type: DocumentType; label: string; placeholder: string }[] = [
   { type: 'rc', label: 'RC Book', placeholder: 'e.g. KA14-RC-1024' },
@@ -114,6 +124,40 @@ interface PreviewModalState {
 
 type FinalDecision = 'clear' | 'problem' | null;
 
+interface PersistedDraft {
+  savedAt: string;
+  checkPostId: string;
+  vehicleNo: string;
+  allowNonStandardPlate: boolean;
+  vehicleType: VehicleType;
+  make: string;
+  purpose: string;
+  destination: string;
+  driverName: string;
+  driverPhone: string;
+  driverIdType: string;
+  driverIdNumber: string;
+  passengers: Person[];
+  documents: {
+    type: DocumentType;
+    number: string;
+    expiryDate: string;
+    status: DocumentStatus;
+    remarks: string;
+    attachmentIds: string[];
+  }[];
+  cashAmount: string;
+  cashPurpose: string;
+  goods: string;
+  remarks: string;
+  photoIds: string[];
+  videoId: string | null;
+  decision: FinalDecision;
+  overrideReason: string;
+  selectedIssues: InspectionIssueType[];
+  issueDescription: string;
+}
+
 function createInitialDocuments(): DocumentFormRow[] {
   return DOCUMENT_ORDER.map(({ type }) => ({
     type,
@@ -150,12 +194,52 @@ function resultBadgeMeta(result: Inspection['result']): {
   return { label: 'Cleared', variant: 'cleared' };
 }
 
+function draftStorageKey(userId: string | undefined): string {
+  return `${DRAFT_STORAGE_PREFIX}${userId ?? 'anon'}`;
+}
+
+function readDraft(key: string): PersistedDraft | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedDraft>;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.documents)) {
+      return null;
+    }
+    return parsed as PersistedDraft;
+  } catch {
+    return null;
+  }
+}
+
+function writeDraft(key: string, draft: PersistedDraft): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(draft));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeDraft(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
 export function InspectPage() {
   const currentUser = useAppStore((s) => s.currentUser);
   const checkPosts = useAppStore((s) => s.checkPosts);
   const inspections = useAppStore((s) => s.inspections);
   const incidents = useAppStore((s) => s.incidents);
   const submitInspection = useAppStore((s) => s.submitInspection);
+
+  const storageKey = draftStorageKey(currentUser?.id);
 
   const canChooseCheckPost =
     currentUser?.role === 'admin' || !currentUser?.checkPostId;
@@ -173,6 +257,7 @@ export function InspectPage() {
   // Form state
   const [checkPostId, setCheckPostId] = useState<string>(defaultCheckPostId);
   const [vehicleNo, setVehicleNo] = useState<string>('');
+  const [allowNonStandardPlate, setAllowNonStandardPlate] = useState<boolean>(false);
   const [vehicleType, setVehicleType] = useState<VehicleType>('Car');
   const [make, setMake] = useState<string>('');
   const [purpose, setPurpose] = useState<string>('');
@@ -208,7 +293,18 @@ export function InspectPage() {
 
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [previewModal, setPreviewModal] = useState<PreviewModalState | null>(null);
+  const [discardModalOpen, setDiscardModalOpen] = useState<boolean>(false);
+  const [duplicateCandidate, setDuplicateCandidate] = useState<Inspection | null>(null);
+  const [copiedRef, setCopiedRef] = useState<boolean>(false);
+
+  // Draft status state
+  const [draftHydrated, setDraftHydrated] = useState<boolean>(false);
+  const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
+  const [draftRestoredNotice, setDraftRestoredNotice] = useState<string>('');
+  const [draftWarning, setDraftWarning] = useState<string>('');
+
   const [savedResult, setSavedResult] = useState<{
     inspection: Inspection;
     incident: Incident | null;
@@ -219,19 +315,20 @@ export function InspectPage() {
 
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const objectUrlsRef = useRef<Set<string>>(new Set());
+  const submittingRef = useRef<boolean>(false);
 
-  const createTrackedObjectUrl = (blob: Blob): string => {
+  const createTrackedObjectUrl = useCallback((blob: Blob): string => {
     const url = URL.createObjectURL(blob);
     objectUrlsRef.current.add(url);
     return url;
-  };
+  }, []);
 
-  const revokeTrackedObjectUrl = (url: string): void => {
+  const revokeTrackedObjectUrl = useCallback((url: string): void => {
     if (objectUrlsRef.current.has(url)) {
       URL.revokeObjectURL(url);
       objectUrlsRef.current.delete(url);
     }
-  };
+  }, []);
 
   useEffect(() => {
     const urls = objectUrlsRef.current;
@@ -248,6 +345,251 @@ export function InspectPage() {
       setCheckPostId(defaultCheckPostId);
     }
   }, [checkPostId, defaultCheckPostId]);
+
+  // Recover device-local draft and re-hydrate IndexedDB media references on mount
+  useEffect(() => {
+    let active = true;
+    const saved = readDraft(storageKey);
+
+    if (!saved) {
+      setDraftHydrated(true);
+      return;
+    }
+
+    const hydrateMedia = async (ids: string[]): Promise<{
+      items: MediaPreviewItem[];
+      missingCount: number;
+    }> => {
+      const items: MediaPreviewItem[] = [];
+      let missingCount = 0;
+
+      for (const id of ids) {
+        try {
+          const rec = await getMediaFile(id);
+          if (!rec) {
+            missingCount += 1;
+            continue;
+          }
+          items.push({
+            id: rec.id,
+            name: rec.name,
+            mimeType: rec.mimeType,
+            size: rec.size,
+            url: createTrackedObjectUrl(rec.blob),
+            durationSec: rec.durationSec,
+          });
+        } catch {
+          missingCount += 1;
+        }
+      }
+      return { items, missingCount };
+    };
+
+    void (async () => {
+      let totalMissing = 0;
+
+      const hydratedDocs: DocumentFormRow[] = [];
+      for (const { type } of DOCUMENT_ORDER) {
+        const draftDoc = saved.documents.find((d) => d.type === type);
+        const media = await hydrateMedia(draftDoc?.attachmentIds ?? []);
+        totalMissing += media.missingCount;
+        hydratedDocs.push({
+          type,
+          number: draftDoc?.number ?? '',
+          expiryDate: draftDoc?.expiryDate ?? '',
+          status: draftDoc?.status ?? 'verified',
+          remarks: draftDoc?.remarks ?? '',
+          attachments: media.items,
+        });
+      }
+
+      const photoMedia = await hydrateMedia(saved.photoIds ?? []);
+      totalMissing += photoMedia.missingCount;
+
+      let restoredVideo: MediaPreviewItem | null = null;
+      if (saved.videoId) {
+        const vidMedia = await hydrateMedia([saved.videoId]);
+        totalMissing += vidMedia.missingCount;
+        restoredVideo = vidMedia.items[0] ?? null;
+      }
+
+      if (!active) return;
+
+      if (saved.checkPostId && checkPosts.some((cp) => cp.id === saved.checkPostId)) {
+        setCheckPostId(saved.checkPostId);
+      }
+      setVehicleNo(saved.vehicleNo ?? '');
+      setAllowNonStandardPlate(Boolean(saved.allowNonStandardPlate));
+      setVehicleType(saved.vehicleType ?? 'Car');
+      setMake(saved.make ?? '');
+      setPurpose(saved.purpose ?? '');
+      setDestination(saved.destination ?? '');
+      setDriverName(saved.driverName ?? '');
+      setDriverPhone(saved.driverPhone ?? '');
+      setDriverIdType(saved.driverIdType ?? 'Simulated ID');
+      setDriverIdNumber(saved.driverIdNumber ?? '');
+      setPassengers(Array.isArray(saved.passengers) ? saved.passengers : []);
+      setDocuments(hydratedDocs);
+      setCashAmount(saved.cashAmount ?? '0');
+      setCashPurpose(saved.cashPurpose ?? '');
+      setGoods(saved.goods ?? '');
+      setRemarks(saved.remarks ?? '');
+      setVehiclePhotos(photoMedia.items);
+      setVideoItem(restoredVideo);
+      setDecision(saved.decision ?? null);
+      setOverrideReason(saved.overrideReason ?? '');
+      setSelectedIssues(Array.isArray(saved.selectedIssues) ? saved.selectedIssues : []);
+      setIssueDescription(saved.issueDescription ?? '');
+      setDraftSavedAt(saved.savedAt ?? new Date().toISOString());
+      setDraftRestoredNotice(
+        `Recovered device-local draft saved ${formatDateTime(saved.savedAt)}.`
+      );
+      if (totalMissing > 0) {
+        setDraftWarning(
+          `${totalMissing} draft file reference(s) were missing from this browser's IndexedDB and were omitted safely.`
+        );
+      }
+      setDraftHydrated(true);
+    })();
+
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storageKey]);
+
+  const hasUnsavedContent = useMemo(() => {
+    const hasDocContent = documents.some(
+      (d) =>
+        d.number.trim() !== '' ||
+        d.expiryDate !== '' ||
+        d.status !== 'verified' ||
+        d.remarks.trim() !== '' ||
+        d.attachments.length > 0
+    );
+    return (
+      vehicleNo.trim() !== '' ||
+      make.trim() !== '' ||
+      purpose.trim() !== '' ||
+      destination.trim() !== '' ||
+      driverName.trim() !== '' ||
+      driverPhone.trim() !== '' ||
+      driverIdNumber.trim() !== '' ||
+      passengers.length > 0 ||
+      hasDocContent ||
+      (cashAmount.trim() !== '' && cashAmount.trim() !== '0') ||
+      cashPurpose.trim() !== '' ||
+      goods.trim() !== '' ||
+      remarks.trim() !== '' ||
+      vehiclePhotos.length > 0 ||
+      Boolean(videoItem) ||
+      decision !== null ||
+      overrideReason.trim() !== '' ||
+      selectedIssues.length > 0 ||
+      issueDescription.trim() !== ''
+    );
+  }, [
+    vehicleNo,
+    make,
+    purpose,
+    destination,
+    driverName,
+    driverPhone,
+    driverIdNumber,
+    passengers,
+    documents,
+    cashAmount,
+    cashPurpose,
+    goods,
+    remarks,
+    vehiclePhotos,
+    videoItem,
+    decision,
+    overrideReason,
+    selectedIssues,
+    issueDescription,
+  ]);
+
+  // Debounced auto-save draft to device-local localStorage
+  useEffect(() => {
+    if (!draftHydrated || savedResult) return;
+
+    if (!hasUnsavedContent) {
+      removeDraft(storageKey);
+      setDraftSavedAt(null);
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const savedAt = new Date().toISOString();
+      const draft: PersistedDraft = {
+        savedAt,
+        checkPostId,
+        vehicleNo,
+        allowNonStandardPlate,
+        vehicleType,
+        make,
+        purpose,
+        destination,
+        driverName,
+        driverPhone,
+        driverIdType,
+        driverIdNumber,
+        passengers,
+        documents: documents.map((d) => ({
+          type: d.type,
+          number: d.number,
+          expiryDate: d.expiryDate,
+          status: d.status,
+          remarks: d.remarks,
+          attachmentIds: d.attachments.map((a) => a.id),
+        })),
+        cashAmount,
+        cashPurpose,
+        goods,
+        remarks,
+        photoIds: vehiclePhotos.map((p) => p.id),
+        videoId: videoItem?.id ?? null,
+        decision,
+        overrideReason,
+        selectedIssues,
+        issueDescription,
+      };
+      if (writeDraft(storageKey, draft)) {
+        setDraftSavedAt(savedAt);
+      }
+    }, 300);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    draftHydrated,
+    savedResult,
+    hasUnsavedContent,
+    storageKey,
+    checkPostId,
+    vehicleNo,
+    allowNonStandardPlate,
+    vehicleType,
+    make,
+    purpose,
+    destination,
+    driverName,
+    driverPhone,
+    driverIdType,
+    driverIdNumber,
+    passengers,
+    documents,
+    cashAmount,
+    cashPurpose,
+    goods,
+    remarks,
+    vehiclePhotos,
+    videoItem,
+    decision,
+    overrideReason,
+    selectedIssues,
+    issueDescription,
+  ]);
 
   // Live vehicle history lookup (ignores spaces, hyphens, letter case)
   const normalizedVehicleNo = useMemo(
@@ -543,7 +885,7 @@ export function InspectPage() {
     });
   };
 
-  // Reset form (cleanupMedia=true deletes unsubmitted blobs from IndexedDB)
+  // Reset form (cleanupMedia=true deletes unsubmitted draft blobs from IndexedDB)
   const resetForm = async (cleanupMedia: boolean) => {
     if (cleanupMedia) {
       const idsToDelete: string[] = [
@@ -563,8 +905,17 @@ export function InspectPage() {
     }
     objectUrlsRef.current.clear();
 
+    removeDraft(storageKey);
+    setDraftSavedAt(null);
+    setDraftRestoredNotice('');
+    setDraftWarning('');
+    setDuplicateCandidate(null);
+    setDiscardModalOpen(false);
+    setCopiedRef(false);
+
     setCheckPostId(defaultCheckPostId);
     setVehicleNo('');
+    setAllowNonStandardPlate(false);
     setVehicleType('Car');
     setMake('');
     setPurpose('');
@@ -596,9 +947,161 @@ export function InspectPage() {
     setPreviewModal(null);
   };
 
+  const commitSubmission = () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+
+    try {
+      const cleanedVehicleNo = vehicleNo.trim().toUpperCase();
+      const cleanedDocuments: DocumentCheck[] = documents.map((doc) => {
+        const attachmentIds = doc.attachments.map((att) => att.id);
+        return {
+          type: doc.type,
+          number: doc.number.trim() || `${doc.type.toUpperCase()}-UNRECORDED`,
+          expiryDate: doc.expiryDate || undefined,
+          status: doc.status,
+          remarks: doc.remarks.trim() || undefined,
+          ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+        };
+      });
+
+      const photoIds = vehiclePhotos.map((p) => p.id);
+      const docFileCount = documents.reduce((sum, d) => sum + d.attachments.length, 0);
+      const cleanedPassengers: Person[] = passengers
+        .map((p) => ({
+          name: p.name.trim(),
+          phone: p.phone?.trim() || undefined,
+          idType: p.idType?.trim() || undefined,
+          idNumber: p.idNumber?.trim() || undefined,
+        }))
+        .filter((p) => p.name.length > 0);
+
+      const numericCash = Number(cashAmount) || 0;
+
+      let result: Inspection['result'] = 'cleared';
+      let savedIssues: InspectionIssueType[] | undefined;
+      let savedIssueDescription: string | undefined;
+      let savedOverrideReason: string | undefined;
+      let incidentPayload:
+        | {
+            category: IncidentCategory;
+            description: string;
+            evidence: string[];
+            status: 'reported';
+          }
+        | undefined;
+
+      if (decision === 'clear') {
+        result = 'cleared';
+        if (flaggedDocuments.length > 0) {
+          savedOverrideReason = overrideReason.trim();
+        }
+      } else if (decision === 'problem') {
+        savedIssues = [...selectedIssues];
+        savedIssueDescription = issueDescription.trim();
+
+        if (nonDocIssues.length === 0) {
+          // Document issue alone: save inspection, no incident.
+          result = 'document_issue';
+        } else {
+          // Any non-document issue: suspected + one linked incident.
+          result = 'suspected';
+          const primaryCategory = nonDocIssues[0];
+          const issueLabels = savedIssues.map(
+            (issue) => ISSUE_LABEL_MAP.get(issue) ?? issue
+          );
+
+          const evidence: string[] = [];
+          for (const doc of documents) {
+            const docLabel = DOC_LABEL_MAP.get(doc.type) ?? doc.type;
+            for (const att of doc.attachments) {
+              evidence.push(`${docLabel} file ID: ${att.id} (${att.name})`);
+            }
+          }
+          for (const photo of vehiclePhotos) {
+            evidence.push(`Vehicle photo ID: ${photo.id} (${photo.name})`);
+          }
+          if (videoItem) {
+            evidence.push(
+              `Inspection video ID: ${videoItem.id} (${videoItem.name}${
+                videoItem.durationSec ? `, ${videoItem.durationSec.toFixed(1)}s` : ''
+              })`
+            );
+          }
+
+          incidentPayload = {
+            category: primaryCategory,
+            description: `Issues reported: ${issueLabels.join(', ')}. Vehicle ${cleanedVehicleNo}: ${savedIssueDescription}`,
+            evidence,
+            status: 'reported',
+          };
+        }
+      }
+
+      const { inspection, incident } = submitInspection({
+        inspection: {
+          checkPostId,
+          officerId: currentUser?.id ?? 'system',
+          vehicleNo: cleanedVehicleNo,
+          vehicleType,
+          make: make.trim() || 'Not specified',
+          driver: {
+            name: driverName.trim(),
+            phone: driverPhone.trim() || undefined,
+            idType: driverIdType || undefined,
+            idNumber: driverIdNumber.trim() || undefined,
+          },
+          passengers: cleanedPassengers,
+          purpose: purpose.trim() || 'Routine travel',
+          destination: destination.trim() || 'Not specified',
+          documents: cleanedDocuments,
+          cashAmount: numericCash,
+          cashPurpose: cashPurpose.trim() || undefined,
+          goods: goods.trim() || 'None declared',
+          photos: [],
+          ...(photoIds.length > 0 ? { photoIds } : {}),
+          ...(videoItem ? { videoId: videoItem.id } : {}),
+          ...(savedIssues ? { issues: savedIssues } : {}),
+          ...(savedIssueDescription ? { issueDescription: savedIssueDescription } : {}),
+          ...(savedOverrideReason ? { overrideReason: savedOverrideReason } : {}),
+          remarks: remarks.trim() || savedIssueDescription || savedOverrideReason || '',
+          result,
+        },
+        incident: incidentPayload,
+      });
+
+      // Clear local draft on success while keeping submitted media blobs in IndexedDB
+      removeDraft(storageKey);
+      setDraftSavedAt(null);
+      setDraftRestoredNotice('');
+      setDraftWarning('');
+      setDuplicateCandidate(null);
+
+      setSavedResult({
+        inspection,
+        incident,
+        docFileCount,
+        photoCount: photoIds.length,
+        hasVideo: Boolean(videoItem),
+      });
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to save the inspection. Your draft is still preserved locally.'
+      );
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    }
+  };
+
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     setSubmitError('');
+
+    if (submittingRef.current) return;
 
     if (activeUploadInProgress) {
       setSubmitError('Please wait until file uploads finish before submitting.');
@@ -609,11 +1112,21 @@ export function InspectPage() {
     if (!checkPostId) {
       errors.checkPostId = 'Select a check post.';
     }
-    if (!vehicleNo.trim()) {
+    const normPlate = normalizeVehicleNo(vehicleNo);
+    if (!normPlate) {
       errors.vehicleNo = 'Enter the vehicle registration number.';
+    } else if (!allowNonStandardPlate && !FULL_PLATE_RE.test(normPlate)) {
+      errors.vehicleNo =
+        'Use a valid Indian plate format (e.g. KA-14-MC-4821 or 22-BH-1234-AA), or check "Temporary / non-standard plate".';
     }
     if (!driverName.trim()) {
       errors.driverName = 'Enter the driver name.';
+    }
+    if (driverPhone.trim()) {
+      const compactPhone = driverPhone.replace(/[\s-]+/g, '');
+      if (!PHONE_RE.test(compactPhone)) {
+        errors.driverPhone = 'Enter a valid 10–13 digit phone number or leave blank.';
+      }
     }
     if (cashAmount.trim() !== '') {
       const parsedCash = Number(cashAmount);
@@ -648,131 +1161,31 @@ export function InspectPage() {
 
     setFormErrors({});
 
-    const cleanedVehicleNo = vehicleNo.trim().toUpperCase();
-    const cleanedDocuments: DocumentCheck[] = documents.map((doc) => {
-      const attachmentIds = doc.attachments.map((att) => att.id);
-      return {
-        type: doc.type,
-        number: doc.number.trim() || `${doc.type.toUpperCase()}-UNRECORDED`,
-        expiryDate: doc.expiryDate || undefined,
-        status: doc.status,
-        remarks: doc.remarks.trim() || undefined,
-        ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
-      };
-    });
+    // Accidental duplicate guard: same vehicle at same post within 5 minutes
+    const nowMs = Date.now();
+    const recentDuplicate = inspections.find(
+      (ins) =>
+        ins.checkPostId === checkPostId &&
+        normalizeVehicleNo(ins.vehicleNo) === normPlate &&
+        nowMs - new Date(ins.createdAt).getTime() <= DUPLICATE_WINDOW_MS
+    );
 
-    const photoIds = vehiclePhotos.map((p) => p.id);
-    const docFileCount = documents.reduce((sum, d) => sum + d.attachments.length, 0);
-    const cleanedPassengers: Person[] = passengers
-      .map((p) => ({
-        name: p.name.trim(),
-        phone: p.phone?.trim() || undefined,
-        idType: p.idType?.trim() || undefined,
-        idNumber: p.idNumber?.trim() || undefined,
-      }))
-      .filter((p) => p.name.length > 0);
-
-    const numericCash = Number(cashAmount) || 0;
-
-    let result: Inspection['result'] = 'cleared';
-    let savedIssues: InspectionIssueType[] | undefined;
-    let savedIssueDescription: string | undefined;
-    let savedOverrideReason: string | undefined;
-    let incidentPayload:
-      | {
-          category: IncidentCategory;
-          description: string;
-          evidence: string[];
-          status: 'reported';
-        }
-      | undefined;
-
-    if (decision === 'clear') {
-      result = 'cleared';
-      if (flaggedDocuments.length > 0) {
-        savedOverrideReason = overrideReason.trim();
-      }
-    } else if (decision === 'problem') {
-      savedIssues = [...selectedIssues];
-      savedIssueDescription = issueDescription.trim();
-
-      if (nonDocIssues.length === 0) {
-        // Document issue alone: save inspection, no incident.
-        result = 'document_issue';
-      } else {
-        // Any non-document issue: suspected + one linked incident.
-        result = 'suspected';
-        const primaryCategory = nonDocIssues[0];
-        const issueLabels = savedIssues.map(
-          (issue) => ISSUE_LABEL_MAP.get(issue) ?? issue
-        );
-
-        const evidence: string[] = [];
-        for (const doc of documents) {
-          const docLabel = DOC_LABEL_MAP.get(doc.type) ?? doc.type;
-          for (const att of doc.attachments) {
-            evidence.push(`${docLabel} file ID: ${att.id} (${att.name})`);
-          }
-        }
-        for (const photo of vehiclePhotos) {
-          evidence.push(`Vehicle photo ID: ${photo.id} (${photo.name})`);
-        }
-        if (videoItem) {
-          evidence.push(
-            `Inspection video ID: ${videoItem.id} (${videoItem.name}${
-              videoItem.durationSec ? `, ${videoItem.durationSec.toFixed(1)}s` : ''
-            })`
-          );
-        }
-
-        incidentPayload = {
-          category: primaryCategory,
-          description: `Issues reported: ${issueLabels.join(', ')}. Vehicle ${cleanedVehicleNo}: ${savedIssueDescription}`,
-          evidence,
-          status: 'reported',
-        };
-      }
+    if (recentDuplicate) {
+      setDuplicateCandidate(recentDuplicate);
+      return;
     }
 
-    const { inspection, incident } = submitInspection({
-      inspection: {
-        checkPostId,
-        officerId: currentUser?.id ?? 'system',
-        vehicleNo: cleanedVehicleNo,
-        vehicleType,
-        make: make.trim() || 'Not specified',
-        driver: {
-          name: driverName.trim(),
-          phone: driverPhone.trim() || undefined,
-          idType: driverIdType || undefined,
-          idNumber: driverIdNumber.trim() || undefined,
-        },
-        passengers: cleanedPassengers,
-        purpose: purpose.trim() || 'Routine travel',
-        destination: destination.trim() || 'Not specified',
-        documents: cleanedDocuments,
-        cashAmount: numericCash,
-        cashPurpose: cashPurpose.trim() || undefined,
-        goods: goods.trim() || 'None declared',
-        photos: [],
-        ...(photoIds.length > 0 ? { photoIds } : {}),
-        ...(videoItem ? { videoId: videoItem.id } : {}),
-        ...(savedIssues ? { issues: savedIssues } : {}),
-        ...(savedIssueDescription ? { issueDescription: savedIssueDescription } : {}),
-        ...(savedOverrideReason ? { overrideReason: savedOverrideReason } : {}),
-        remarks: remarks.trim() || savedIssueDescription || savedOverrideReason || '',
-        result,
-      },
-      incident: incidentPayload,
-    });
+    commitSubmission();
+  };
 
-    setSavedResult({
-      inspection,
-      incident,
-      docFileCount,
-      photoCount: photoIds.length,
-      hasVideo: Boolean(videoItem),
-    });
+  const handleCopyRef = async (refNo: string) => {
+    try {
+      await navigator.clipboard.writeText(refNo);
+      setCopiedRef(true);
+      window.setTimeout(() => setCopiedRef(false), 2500);
+    } catch {
+      setCopiedRef(false);
+    }
   };
 
   if (savedResult) {
@@ -780,13 +1193,51 @@ export function InspectPage() {
     return (
       <div className="max-w-3xl mx-auto space-y-6">
         <PageHeader
-          title="Inspection Recorded"
-          subtitle={`Reference ${savedResult.inspection.refNo} saved to the shared log.`}
-          badge={<Badge variant={meta.variant}>{meta.label}</Badge>}
+          title="Inspection Submitted"
+          subtitle={`Record synced to the shared store under reference ${savedResult.inspection.refNo}.`}
+          badge={
+            <div className="flex flex-wrap gap-2">
+              <Badge variant={meta.variant}>{meta.label}</Badge>
+              <Badge variant="navy" dot={false}>
+                Centrally synced record
+              </Badge>
+            </div>
+          }
         />
 
         <Card>
           <div className="space-y-5">
+            {/* Highlighted reference box */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-navy-100 bg-navy-50 px-4 py-3.5">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-navy-700">
+                  Inspection Reference Number
+                </p>
+                <p className="font-mono text-xl sm:text-2xl font-bold text-navy-900 mt-0.5">
+                  {savedResult.inspection.refNo}
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Recorded {formatDateTime(savedResult.inspection.createdAt)} •{' '}
+                  {assignedCheckPost?.name ?? savedResult.inspection.checkPostId}
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                className="min-h-[44px] shrink-0"
+                leftIcon={
+                  copiedRef ? (
+                    <Check className="h-4 w-4 text-emerald-700" />
+                  ) : (
+                    <Copy className="h-4 w-4" />
+                  )
+                }
+                onClick={() => void handleCopyRef(savedResult.inspection.refNo)}
+              >
+                {copiedRef ? 'Copied' : 'Copy ref no'}
+              </Button>
+            </div>
+
             <div className="flex items-start gap-3">
               <div
                 className={[
@@ -809,9 +1260,7 @@ export function InspectPage() {
                   {savedResult.inspection.vehicleNo} — {meta.label}
                 </h2>
                 <p className="text-sm text-slate-600">
-                  Ref <span className="font-mono font-semibold">{savedResult.inspection.refNo}</span>
-                  {' • '}
-                  {assignedCheckPost?.name ?? savedResult.inspection.checkPostId}
+                  Officer: {currentUser?.name ?? savedResult.inspection.officerId}
                 </p>
               </div>
             </div>
@@ -872,7 +1321,7 @@ export function InspectPage() {
               <div className="rounded-lg border border-red-200 bg-red-50 p-4 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-sm font-semibold text-red-900">
-                    Linked incident created ({savedResult.incident.id})
+                    Linked suspected violation incident created ({savedResult.incident.id})
                   </p>
                   <Badge variant="reported">
                     Category: {ISSUE_LABEL_MAP.get(savedResult.incident.category) ?? savedResult.incident.category}
@@ -881,7 +1330,7 @@ export function InspectPage() {
                 <p className="text-xs text-red-800">{savedResult.incident.description}</p>
                 <Link
                   to={`/incidents/${savedResult.incident.id}`}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-900 underline underline-offset-2 hover:text-red-700"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 text-xs font-semibold text-red-900 underline underline-offset-2 hover:text-red-700"
                 >
                   Open incident details
                   <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -897,13 +1346,21 @@ export function InspectPage() {
               </div>
             )}
 
-            <p className="text-xs text-slate-500">
-              Uploaded files are saved locally in IndexedDB; only their IDs are stored in the shared inspection store.
-            </p>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 flex items-start gap-2">
+              <HardDrive className="h-4 w-4 text-slate-500 shrink-0 mt-0.5" aria-hidden="true" />
+              <p>
+                Structured inspection data is <strong>centrally synced</strong> across
+                browser tabs (<code className="font-mono">localStorage</code>).
+                Uploaded media files remain <strong>device-local</strong> in this
+                browser&apos;s <code className="font-mono">IndexedDB</code> until a
+                backend file storage API is connected.
+              </p>
+            </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-2">
+            <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3 pt-2">
               <Button
                 variant="primary"
+                className="min-h-[44px]"
                 leftIcon={<ClipboardCheck className="h-4 w-4" />}
                 onClick={() => {
                   setSavedResult(null);
@@ -912,8 +1369,13 @@ export function InspectPage() {
               >
                 Start another inspection
               </Button>
-              <Link to="/history">
-                <Button variant="secondary" leftIcon={<History className="h-4 w-4" />}>
+              <Link to="/history" className="sm:w-auto">
+                <Button
+                  variant="secondary"
+                  fullWidth
+                  className="min-h-[44px]"
+                  leftIcon={<History className="h-4 w-4" />}
+                >
                   View inspection history
                 </Button>
               </Link>
@@ -925,23 +1387,77 @@ export function InspectPage() {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6 pb-8" noValidate>
+    <form onSubmit={handleSubmit} className="space-y-6 pb-10" noValidate>
       <PageHeader
         title="New Vehicle Inspection"
-        subtitle="Record vehicle details, prior visit history, document uploads, media, and final decision."
-        badge={<Badge variant="amber">Prototype • Local IndexedDB Media</Badge>}
+        subtitle="Record vehicle details, prior visit history, simulated document checks, evidence media, and final decision."
+        badge={
+          <div className="flex flex-wrap gap-2">
+            <Badge variant="amber">Simulated Document Checks</Badge>
+            <Badge variant={draftSavedAt ? 'pending' : 'navy'} dot={false}>
+              {draftSavedAt ? 'Device-local draft' : 'Ready to submit'}
+            </Badge>
+          </div>
+        }
         actions={
           <Button
             variant="secondary"
             size="sm"
+            className="min-h-[44px] sm:min-h-[38px]"
             leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
-            onClick={() => void resetForm(true)}
-            disabled={activeUploadInProgress}
+            onClick={() => {
+              if (hasUnsavedContent) {
+                setDiscardModalOpen(true);
+              } else {
+                void resetForm(true);
+              }
+            }}
+            disabled={activeUploadInProgress || isSubmitting}
           >
-            Clear form
+            Discard draft
           </Button>
         }
       />
+
+      {/* Device-local draft banner (distinct from centrally synced records) */}
+      {(draftSavedAt || draftRestoredNotice || draftWarning) && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 space-y-2">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-start gap-2.5 text-xs text-amber-950">
+              <HardDrive className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">
+                  Device-local draft — not yet submitted or centrally synchronized
+                </p>
+                <p className="mt-0.5 text-amber-900">
+                  {draftRestoredNotice
+                    ? `${draftRestoredNotice} `
+                    : ''}
+                  {draftSavedAt
+                    ? `Auto-saved locally at ${formatDateTime(draftSavedAt)}.`
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="min-h-[44px] sm:min-h-[36px] shrink-0"
+              leftIcon={<Trash2 className="h-3.5 w-3.5 text-red-700" />}
+              onClick={() => setDiscardModalOpen(true)}
+              disabled={activeUploadInProgress || isSubmitting}
+            >
+              Discard draft
+            </Button>
+          </div>
+          {draftWarning && (
+            <p className="text-xs font-medium text-red-800" role="alert">
+              {draftWarning}
+            </p>
+          )}
+        </div>
+      )}
 
       {submitError && (
         <div
@@ -952,11 +1468,13 @@ export function InspectPage() {
           <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0 text-red-700" aria-hidden="true" />
           <div>
             <p className="font-semibold">{submitError}</p>
-            <ul className="mt-1 list-disc pl-4 text-xs space-y-0.5">
-              {Object.values(formErrors).map((msg) => (
-                <li key={msg}>{msg}</li>
-              ))}
-            </ul>
+            {Object.values(formErrors).length > 0 && (
+              <ul className="mt-1 list-disc pl-4 text-xs space-y-0.5">
+                {Object.values(formErrors).map((msg) => (
+                  <li key={msg}>{msg}</li>
+                ))}
+              </ul>
+            )}
           </div>
         </div>
       )}
@@ -971,6 +1489,7 @@ export function InspectPage() {
               wrapperClassName="sm:w-96"
               value={checkPostId}
               onChange={(e) => setCheckPostId(e.target.value)}
+              className="min-h-[44px]"
               options={checkPosts.map((cp) => ({
                 value: cp.id,
                 label: `${cp.name}${cp.status === 'inactive' ? ' (Inactive)' : ''}`,
@@ -998,10 +1517,10 @@ export function InspectPage() {
         </div>
       </Card>
 
-      {/* Section 1: Vehicle Details + Live Vehicle History */}
+      {/* Section 1: Vehicle Details + OCR + Live Vehicle History */}
       <Card
         title="1. Vehicle Details"
-        subtitle="Enter the full registration number to immediately view prior inspections across check posts."
+        subtitle="Enter or scan the registration number to view prior inspections across check posts."
       >
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1021,12 +1540,13 @@ export function InspectPage() {
               }}
               error={formErrors.vehicleNo}
               hint="Spaces, hyphens & case ignored. Sample repeats: KA-14-MC-4821, KA-14-P-2041."
-              className="font-mono uppercase tracking-wide"
+              className="min-h-[44px] font-mono uppercase tracking-wide"
             />
             <Select
               label="Vehicle Type"
               value={vehicleType}
               onChange={(e) => setVehicleType(e.target.value as VehicleType)}
+              className="min-h-[44px]"
               options={VEHICLE_TYPES.map((vt) => ({ value: vt, label: vt }))}
             />
             <Input
@@ -1034,8 +1554,40 @@ export function InspectPage() {
               placeholder="e.g. Mahindra Scorpio"
               value={make}
               onChange={(e) => setMake(e.target.value)}
+              className="min-h-[44px]"
             />
           </div>
+
+          <label className="inline-flex min-h-[40px] items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={allowNonStandardPlate}
+              onChange={(e) => {
+                setAllowNonStandardPlate(e.target.checked);
+                if (formErrors.vehicleNo) {
+                  setFormErrors((prev) => {
+                    const { vehicleNo: _cleared, ...rest } = prev;
+                    return rest;
+                  });
+                }
+              }}
+              className="h-4 w-4 accent-navy-800"
+            />
+            <span>Temporary / non-standard plate (allow custom format)</span>
+          </label>
+
+          {/* Optional lazy-loaded Tesseract.js OCR */}
+          <PlateOcrPanel
+            onApplyPlate={(plate) => {
+              setVehicleNo(plate);
+              if (formErrors.vehicleNo) {
+                setFormErrors((prev) => {
+                  const { vehicleNo: _cleared, ...rest } = prev;
+                  return rest;
+                });
+              }
+            }}
+          />
 
           {/* Instant Vehicle History Card */}
           {showVehicleHistory && (
@@ -1186,12 +1738,14 @@ export function InspectPage() {
               placeholder="e.g. Business travel, Goods delivery, Family visit"
               value={purpose}
               onChange={(e) => setPurpose(e.target.value)}
+              className="min-h-[44px]"
             />
             <Input
               label="Destination"
               placeholder="e.g. Chitradurga"
               value={destination}
               onChange={(e) => setDestination(e.target.value)}
+              className="min-h-[44px]"
             />
           </div>
         </div>
@@ -1205,6 +1759,7 @@ export function InspectPage() {
           <Button
             variant="secondary"
             size="sm"
+            className="min-h-[44px] sm:min-h-[36px]"
             leftIcon={<Plus className="h-3.5 w-3.5" />}
             onClick={handleAddPassenger}
           >
@@ -1229,18 +1784,30 @@ export function InspectPage() {
                 }
               }}
               error={formErrors.driverName}
+              className="min-h-[44px]"
             />
             <Input
               label="Driver Phone"
               type="tel"
               placeholder="10-digit number"
               value={driverPhone}
-              onChange={(e) => setDriverPhone(e.target.value)}
+              onChange={(e) => {
+                setDriverPhone(e.target.value);
+                if (formErrors.driverPhone) {
+                  setFormErrors((prev) => {
+                    const { driverPhone: _cleared, ...rest } = prev;
+                    return rest;
+                  });
+                }
+              }}
+              error={formErrors.driverPhone}
+              className="min-h-[44px]"
             />
             <Select
               label="ID Type"
               value={driverIdType}
               onChange={(e) => setDriverIdType(e.target.value)}
+              className="min-h-[44px]"
               options={ID_TYPE_OPTIONS}
             />
             <Input
@@ -1248,6 +1815,7 @@ export function InspectPage() {
               placeholder="e.g. SIM-ID-1001"
               value={driverIdNumber}
               onChange={(e) => setDriverIdNumber(e.target.value)}
+              className="min-h-[44px]"
             />
           </div>
 
@@ -1268,6 +1836,7 @@ export function InspectPage() {
                     onChange={(e) =>
                       handleUpdatePassenger(idx, 'name', e.target.value)
                     }
+                    className="min-h-[44px]"
                   />
                   <Input
                     label="Phone"
@@ -1277,13 +1846,14 @@ export function InspectPage() {
                     onChange={(e) =>
                       handleUpdatePassenger(idx, 'phone', e.target.value)
                     }
+                    className="min-h-[44px]"
                   />
                   <Button
                     variant="ghost"
                     size="sm"
                     onClick={() => handleRemovePassenger(idx)}
                     aria-label={`Remove passenger ${idx + 1}`}
-                    className="text-red-700 hover:bg-red-50 hover:text-red-800 h-9"
+                    className="text-red-700 hover:bg-red-50 hover:text-red-800 min-h-[44px]"
                   >
                     <Trash2 className="h-4 w-4" />
                   </Button>
@@ -1296,8 +1866,8 @@ export function InspectPage() {
 
       {/* Section 3: Documents & Per-Document File Upload */}
       <Card
-        title="3. Document Checks & Uploads"
-        subtitle="Verify RC, Driving Licence, Insurance, and Other Permit. Upload photos or PDFs (stored in IndexedDB; IDs only in shared store)."
+        title="3. Document Checks & Uploads (Simulated)"
+        subtitle="Verify RC, Driving Licence, Insurance, and Other Permit. Upload photos or PDFs (stored locally in IndexedDB; IDs only in shared store)."
       >
         <div className="space-y-4">
           {documents.map((doc) => {
@@ -1324,7 +1894,9 @@ export function InspectPage() {
                       {meta.label}
                     </h3>
                   </div>
-                  <Badge variant={doc.status}>{doc.status.charAt(0).toUpperCase() + doc.status.slice(1)}</Badge>
+                  <Badge variant={doc.status}>
+                    {doc.status.charAt(0).toUpperCase() + doc.status.slice(1)}
+                  </Badge>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1335,6 +1907,7 @@ export function InspectPage() {
                     onChange={(e) =>
                       updateDocField(doc.type, 'number', e.target.value)
                     }
+                    className="min-h-[44px]"
                   />
                   <Input
                     label="Expiry Date"
@@ -1343,6 +1916,7 @@ export function InspectPage() {
                     onChange={(e) =>
                       updateDocField(doc.type, 'expiryDate', e.target.value)
                     }
+                    className="min-h-[44px]"
                   />
                   <Select
                     label="Status"
@@ -1354,6 +1928,7 @@ export function InspectPage() {
                         e.target.value as DocumentStatus
                       )
                     }
+                    className="min-h-[44px]"
                     options={DOC_STATUS_OPTIONS}
                   />
                   <Input
@@ -1363,13 +1938,14 @@ export function InspectPage() {
                     onChange={(e) =>
                       updateDocField(doc.type, 'remarks', e.target.value)
                     }
+                    className="min-h-[44px]"
                   />
                 </div>
 
                 {/* Upload control & previews */}
                 <div className="space-y-2 pt-1">
                   <div className="flex flex-wrap items-center gap-3">
-                    <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-colors cursor-pointer">
+                    <label className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-colors cursor-pointer">
                       <Upload className="h-3.5 w-3.5 text-navy-700" aria-hidden="true" />
                       {isUploading ? 'Saving file...' : `Upload ${meta.label} photo / PDF`}
                       <input
@@ -1455,7 +2031,7 @@ export function InspectPage() {
                               type="button"
                               onClick={() => void handleRemoveDocumentFile(doc.type, att)}
                               aria-label={`Remove ${att.name}`}
-                              className="rounded-md p-1 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                              className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
                             >
                               <Trash2 className="h-4 w-4" />
                             </button>
@@ -1494,12 +2070,14 @@ export function InspectPage() {
                 }
               }}
               error={formErrors.cashAmount}
+              className="min-h-[44px]"
             />
             <Input
               label="Cash Purpose / Source"
               placeholder="e.g. Fuel expenses, agricultural procurement"
               value={cashPurpose}
               onChange={(e) => setCashPurpose(e.target.value)}
+              className="min-h-[44px]"
             />
           </div>
           <Input
@@ -1507,6 +2085,7 @@ export function InspectPage() {
             placeholder="e.g. Personal luggage, electronics cartons, none"
             value={goods}
             onChange={(e) => setGoods(e.target.value)}
+            className="min-h-[44px]"
           />
           <div className="flex flex-col gap-1.5">
             <label
@@ -1530,7 +2109,7 @@ export function InspectPage() {
       {/* Section 5: Vehicle Photos & Inspection Video */}
       <Card
         title="5. Vehicle Photos & Inspection Video"
-        subtitle="Media is stored locally in IndexedDB; only file IDs are saved in the shared store."
+        subtitle="Media is stored locally in IndexedDB on this device; only file IDs are saved in the shared store."
       >
         <div className="space-y-6">
           {/* Vehicle photos */}
@@ -1542,7 +2121,7 @@ export function InspectPage() {
                   Vehicle Photos ({vehiclePhotos.length})
                 </h3>
               </div>
-              <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-colors cursor-pointer">
+              <label className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-colors cursor-pointer">
                 <Upload className="h-3.5 w-3.5 text-navy-700" aria-hidden="true" />
                 {photoUploading ? 'Saving photos...' : 'Add vehicle photos'}
                 <input
@@ -1604,7 +2183,7 @@ export function InspectPage() {
                         type="button"
                         onClick={() => void handleRemoveVehiclePhoto(photo)}
                         aria-label={`Remove ${photo.name}`}
-                        className="rounded p-1 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer shrink-0"
+                        className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded p-1 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer shrink-0"
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
@@ -1626,7 +2205,7 @@ export function InspectPage() {
                   Inspection Video {videoItem ? '(1 / 1)' : '(0 / 1)'}
                 </h3>
               </div>
-              <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-colors cursor-pointer">
+              <label className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-colors cursor-pointer">
                 <Upload className="h-3.5 w-3.5 text-navy-700" aria-hidden="true" />
                 {videoUploading
                   ? 'Checking video...'
@@ -1675,6 +2254,7 @@ export function InspectPage() {
                   <Button
                     variant="secondary"
                     size="sm"
+                    className="min-h-[44px]"
                     leftIcon={<Trash2 className="h-3.5 w-3.5 text-red-700" />}
                     onClick={() => void handleRemoveVideo()}
                   >
@@ -1690,7 +2270,7 @@ export function InspectPage() {
       {/* Section 6: Final Decision — Two Large Buttons */}
       <Card
         title="6. Final Decision"
-        subtitle="Select one outcome to complete this inspection."
+        subtitle="Select one outcome to complete this inspection. Flagged cases remain suspected violations until confirmed by an authorized officer."
       >
         <div className="space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1743,7 +2323,7 @@ export function InspectPage() {
             </p>
           )}
 
-          {/* Green branch: no extra questions unless a doc is missing/expired/mismatch */}
+          {/* Green branch: override reason required if a doc is flagged */}
           {decision === 'clear' && flaggedDocuments.length > 0 && (
             <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3">
               <div className="flex items-start gap-2.5">
@@ -1817,7 +2397,7 @@ export function InspectPage() {
                       <label
                         key={issue.value}
                         className={[
-                          'flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-sm font-medium transition-colors cursor-pointer select-none',
+                          'flex min-h-[44px] items-center gap-2.5 rounded-lg border px-3 py-2.5 text-sm font-medium transition-colors cursor-pointer select-none',
                           checked
                             ? 'border-red-600 bg-white text-red-900 ring-2 ring-red-100'
                             : 'border-slate-300 bg-white text-slate-800 hover:border-red-300',
@@ -1908,18 +2488,26 @@ export function InspectPage() {
           )}
 
           {/* Submit bar */}
-          <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-200">
+          <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-3 pt-2 border-t border-slate-200">
             <Button
               type="button"
               variant="secondary"
-              onClick={() => void resetForm(true)}
-              disabled={activeUploadInProgress}
+              className="min-h-[44px]"
+              onClick={() => {
+                if (hasUnsavedContent) {
+                  setDiscardModalOpen(true);
+                } else {
+                  void resetForm(true);
+                }
+              }}
+              disabled={activeUploadInProgress || isSubmitting}
             >
               Reset
             </Button>
             <Button
               type="submit"
               size="lg"
+              className="min-h-[48px]"
               variant={
                 decision === 'clear'
                   ? 'success'
@@ -1927,7 +2515,7 @@ export function InspectPage() {
                     ? 'danger'
                     : 'primary'
               }
-              disabled={activeUploadInProgress}
+              disabled={activeUploadInProgress || isSubmitting}
               leftIcon={
                 decision === 'clear' ? (
                   <CheckCircle2 className="h-5 w-5" />
@@ -1938,17 +2526,96 @@ export function InspectPage() {
                 )
               }
             >
-              {activeUploadInProgress
-                ? 'Saving media...'
-                : decision === 'clear'
-                  ? 'Submit All clear'
-                  : decision === 'problem'
-                    ? 'Submit Problem found'
-                    : 'Submit Inspection'}
+              {isSubmitting
+                ? 'Submitting...'
+                : activeUploadInProgress
+                  ? 'Saving media...'
+                  : decision === 'clear'
+                    ? 'Submit All clear'
+                    : decision === 'problem'
+                      ? 'Submit Problem found'
+                      : 'Submit Inspection'}
             </Button>
           </div>
         </div>
       </Card>
+
+      {/* Discard draft confirmation modal */}
+      <Modal
+        open={discardModalOpen}
+        onClose={() => setDiscardModalOpen(false)}
+        title="Discard Inspection Draft?"
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              className="min-h-[44px]"
+              onClick={() => setDiscardModalOpen(false)}
+            >
+              Keep editing
+            </Button>
+            <Button
+              variant="danger"
+              className="min-h-[44px]"
+              onClick={() => void resetForm(true)}
+            >
+              Yes, discard draft
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-slate-700">
+          This clears all unsaved entries in your device-local draft and deletes
+          any unsubmitted photos, document files, or video attached to this draft
+          from local IndexedDB storage. Previously submitted inspections are not affected.
+        </p>
+      </Modal>
+
+      {/* Duplicate submission warning modal */}
+      <Modal
+        open={Boolean(duplicateCandidate)}
+        onClose={() => setDuplicateCandidate(null)}
+        title="Possible Duplicate Inspection"
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              className="min-h-[44px]"
+              onClick={() => setDuplicateCandidate(null)}
+            >
+              Cancel & review
+            </Button>
+            <Button
+              variant="danger"
+              className="min-h-[44px]"
+              onClick={() => commitSubmission()}
+            >
+              Submit anyway
+            </Button>
+          </>
+        }
+      >
+        {duplicateCandidate && (
+          <div className="space-y-2.5 text-sm text-slate-700">
+            <p>
+              <strong className="font-mono text-navy-900">
+                {duplicateCandidate.vehicleNo}
+              </strong>{' '}
+              was already recorded at this check post within the last 5 minutes:
+            </p>
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 space-y-1">
+              <p className="font-mono font-semibold">{duplicateCandidate.refNo}</p>
+              <p>{formatDateTime(duplicateCandidate.createdAt)}</p>
+              <p>Result: {resultBadgeMeta(duplicateCandidate.result).label}</p>
+            </div>
+            <p className="text-xs text-slate-600">
+              Confirm only if this is a separate physical re-inspection.
+            </p>
+          </div>
+        )}
+      </Modal>
 
       {/* Image preview modal */}
       <Modal

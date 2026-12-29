@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { Badge, Modal } from '../ui';
 import { formatFileSize, getMediaFile, type StoredMediaRecord } from '../../lib/mediaDb';
+import { backendApi, getBackendToken } from '../../lib/backendApi';
 import type { Incident, Inspection } from '../../types';
 import {
   DOC_TYPE_LABELS,
@@ -134,6 +135,37 @@ export function EvidenceGallery({ incident, inspection }: EvidenceGalleryProps) 
     void Promise.all(
       mediaDescriptors.map(async (descriptor) => {
         try {
+          if (getBackendToken()) {
+            try {
+              const dl = await backendApi.getEvidenceDownloadUrl(descriptor.id);
+              if (cancelled) return;
+              const record: StoredMediaRecord = {
+                id: dl.id,
+                kind:
+                  descriptor.expectedKind === 'unknown'
+                    ? 'document'
+                    : descriptor.expectedKind,
+                name: dl.fileName,
+                mimeType: dl.mimeType,
+                size: dl.sizeBytes,
+                blob: new Blob(),
+                durationSec: dl.durationSec,
+                createdAt: new Date().toISOString(),
+              };
+              setResolvedMap((prev) => ({
+                ...prev,
+                [descriptor.id]: {
+                  descriptor,
+                  status: 'ready',
+                  record,
+                  url: dl.url,
+                },
+              }));
+              return;
+            } catch {
+              // Fall back to local IndexedDB for unsynced offline files
+            }
+          }
           const record = await getMediaFile(descriptor.id);
           if (cancelled) return;
           if (!record) {

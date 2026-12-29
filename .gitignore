@@ -4,3 +4,27 @@ dist-ssr
 *.local
 .vite
 .DS_Store
+
+# Environment & secrets (NEVER commit credentials)
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+backend-express/.env
+backend-express/.env.*
+!backend-express/.env.example
+
+# Express backend artifacts
+backend-express/node_modules/
+backend-express/dist/
+
+# Python backend
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+backend/.local_evidence/
+.local_evidence/

@@ -5,6 +5,7 @@ import {
   SAMPLE_INSPECTIONS,
   SAMPLE_USERS,
 } from './data/sample';
+import { backendApi, getBackendToken, setBackendToken } from './lib/backendApi';
 import {
   INSPECTION_ISSUE_TYPES,
   type CheckPost,
@@ -423,9 +424,22 @@ export interface AppStoreState {
   checkPosts: CheckPost[];
   inspections: Inspection[];
   incidents: Incident[];
+  backendOnline: boolean;
+  isSyncing: boolean;
+  syncError: string | null;
 
   // Auth actions (sessionStorage — isolated per browser tab)
   login: (userId: string) => User | null;
+  authLogin: (email: string, password: string) => Promise<User>;
+  authRegister: (payload: {
+    email: string;
+    password: string;
+    fullName: string;
+    badgeNo?: string;
+    phone?: string;
+  }) => Promise<User>;
+  hydrateFromBackend: () => Promise<void>;
+  clearSyncError: () => void;
   logout: () => void;
 
   // Shared record actions (localStorage — synced live across browser tabs)
@@ -460,12 +474,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     });
   };
 
+  const hasToken = () => Boolean(getBackendToken());
+
   return {
     currentUser: initialSessionUser,
     users: initialShared.users,
     checkPosts: initialShared.checkPosts,
     inspections: initialShared.inspections,
     incidents: initialShared.incidents,
+    backendOnline: false,
+    isSyncing: false,
+    syncError: null,
+
+    clearSyncError: () => set({ syncError: null }),
 
     login: (userId) => {
       const user = get().users.find((u) => u.id === userId) ?? null;
@@ -475,9 +496,65 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       return user;
     },
 
+    authLogin: async (email, password) => {
+      set({ isSyncing: true, syncError: null });
+      try {
+        const res = await backendApi.login(email, password);
+        setBackendToken(res.accessToken);
+        writeSessionUser(res.user);
+        set({ currentUser: res.user, backendOnline: true, isSyncing: false });
+        await get().hydrateFromBackend();
+        return res.user;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to sign in.';
+        set({ isSyncing: false, syncError: msg });
+        throw err;
+      }
+    },
+
+    authRegister: async (payload) => {
+      set({ isSyncing: true, syncError: null });
+      try {
+        const created = await backendApi.register(payload);
+        set({ isSyncing: false });
+        return created;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Registration failed.';
+        set({ isSyncing: false, syncError: msg });
+        throw err;
+      }
+    },
+
+    hydrateFromBackend: async () => {
+      if (!hasToken()) return;
+      set({ isSyncing: true, syncError: null });
+      try {
+        const [me, checkPosts, inspections, incidents] = await Promise.all([
+          backendApi.me(),
+          backendApi.listCheckPosts(),
+          backendApi.listInspections(),
+          backendApi.listIncidents().catch(() => [] as Incident[]),
+        ]);
+        let users = get().users;
+        if (me.role === 'admin' || me.role === 'supervisor') {
+          users = await backendApi.listUsers().catch(() => [me]);
+        } else {
+          users = [me];
+        }
+        const nextShared: StoredSharedData = { users, checkPosts, inspections, incidents };
+        writeSharedData(nextShared);
+        writeSessionUser(me);
+        set({ ...nextShared, currentUser: me, backendOnline: true, isSyncing: false });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Backend sync failed.';
+        set({ isSyncing: false, syncError: msg });
+      }
+    },
+
     logout: () => {
+      setBackendToken(null);
       writeSessionUser(null);
-      set({ currentUser: null });
+      set({ currentUser: null, syncError: null });
     },
 
     updateUser: (id, patch) => {
@@ -513,6 +590,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         checkPosts: nextCheckPosts,
       };
       commitSharedData(next);
+      if (hasToken()) {
+        void backendApi
+          .updateUser(id, patch)
+          .then(() => get().hydrateFromBackend())
+          .catch((err) => set({ syncError: err instanceof Error ? err.message : 'User update failed' }));
+      }
       return nextUsers[idx];
     },
 
@@ -529,6 +612,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         inspections: [record, ...latest.inspections],
       };
       commitSharedData(next);
+      if (hasToken()) {
+        void backendApi
+          .submitInspection({ inspection: { ...record } }, record.id)
+          .then(() => get().hydrateFromBackend())
+          .catch((err) => set({ syncError: err instanceof Error ? err.message : 'Inspection save failed' }));
+      }
       return record;
     },
 
@@ -574,6 +663,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           : latest.incidents,
       };
       commitSharedData(next);
+      if (hasToken()) {
+        void backendApi
+          .submitInspection(
+            {
+              inspection: { ...inspectionRecord },
+              incident: incidentInput ? { ...incidentInput } : undefined,
+            },
+            inspectionRecord.id
+          )
+          .then(() => get().hydrateFromBackend())
+          .catch((err) => set({ syncError: err instanceof Error ? err.message : 'Inspection save failed' }));
+      }
       return { inspection: inspectionRecord, incident: incidentRecord };
     },
 
@@ -603,6 +704,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         incidents: [record, ...latest.incidents],
       };
       commitSharedData(next);
+      if (hasToken()) {
+        void backendApi
+          .createIncident({
+            inspectionId: record.inspectionId,
+            checkPostId: record.checkPostId,
+            category: record.category,
+            description: record.description,
+            evidence: record.evidence,
+            assignedTo: record.assignedTo ?? null,
+          })
+          .then(() => get().hydrateFromBackend())
+          .catch((err) => set({ syncError: err instanceof Error ? err.message : 'Incident save failed' }));
+      }
       return record;
     },
 
@@ -662,6 +776,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         incidents: nextIncidents,
       };
       commitSharedData(next);
+      if (hasToken()) {
+        void backendApi
+          .updateIncident(id, {
+            status: patch.status,
+            assignedTo: 'assignedTo' in patch ? patch.assignedTo ?? null : undefined,
+            timelineEntry: timelineEntry
+              ? { action: timelineEntry.action, note: timelineEntry.note }
+              : undefined,
+          })
+          .then(() => get().hydrateFromBackend())
+          .catch((err) => set({ syncError: err instanceof Error ? err.message : 'Incident update failed' }));
+      }
       return updated;
     },
 
@@ -686,6 +812,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         checkPosts: synced.checkPosts,
       };
       commitSharedData(next);
+      if (hasToken()) {
+        void backendApi
+          .createCheckPost(record)
+          .then(() => get().hydrateFromBackend())
+          .catch((err) => set({ syncError: err instanceof Error ? err.message : 'Check post save failed' }));
+      }
       return synced.checkPosts[synced.checkPosts.length - 1];
     },
 
@@ -723,6 +855,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         checkPosts: nextCheckPosts,
       };
       commitSharedData(next);
+      if (hasToken()) {
+        void backendApi
+          .updateCheckPost(id, patch)
+          .then(() => get().hydrateFromBackend())
+          .catch((err) => set({ syncError: err instanceof Error ? err.message : 'Check post update failed' }));
+      }
       return nextCheckPosts[idx];
     },
 
@@ -766,3 +904,7 @@ export function attachCrossTabSync(): void {
 }
 
 attachCrossTabSync();
+
+if (typeof window !== 'undefined' && getBackendToken()) {
+  void useAppStore.getState().hydrateFromBackend();
+}
